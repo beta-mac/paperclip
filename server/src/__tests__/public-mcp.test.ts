@@ -445,7 +445,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     for (const candidate of [
       { type: "none" },
       { type: "agent", agentId: randomUUID(), companyId: randomUUID() },
-      { type: "board", source: "local_implicit", userId: "board" },
+      { type: "agent", agentId: randomUUID(), companyId: randomUUID(), source: "local_implicit" },
       { type: "board", source: "mcp_oauth", userId: randomUUID() },
     ] as Request["actor"][]) {
       actor = candidate;
@@ -453,9 +453,10 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect((await request(app).get("/api/mcp/connections")).status).toBe(401);
       expect((await request(app).delete(`/api/mcp/connections/${randomUUID()}`).set("Origin", config.origin)).status).toBe(401);
     }
-    for (const source of ["session", "cloud_tenant"] as const) {
+    for (const source of ["session", "cloud_tenant", "local_implicit"] as const) {
       actor = { type: "board", source, userId: randomUUID() };
       expect((await request(app).get("/api/mcp/setup")).body).toMatchObject({ enabled: true, serverUrl: config.resource });
+      expect((await request(app).get("/api/mcp/connections")).status).toBe(200);
     }
   });
 

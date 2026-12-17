@@ -193,7 +193,12 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
   };
   const deviceOAuth = async (code: string) => agentOAuth && await agentOAuth.ownsDevice(code) ? agentOAuth : oauth;
   const realUser: RequestHandler = (req, _res, next) => {
-    if (req.actor.type !== "board" || !req.actor.userId || !["session", "cloud_tenant"].includes(req.actor.source ?? "")) {
+    // `local_implicit` is only ever assigned to the signed-in board in
+    // `deploymentMode: "local_trusted"` (server/src/middleware/auth.ts). It is
+    // never attached to agent / key / oauth actors, so the board + userId
+    // checks above keep every non-board actor out while letting the local board
+    // manage assistant connections.
+    if (req.actor.type !== "board" || !req.actor.userId || !["session", "cloud_tenant", "local_implicit"].includes(req.actor.source ?? "")) {
       throw new McpOAuthError("access_denied", "Sign in to manage assistant connections.", 401);
     }
     next();

@@ -1,0 +1,43 @@
+diff --git a/server/src/__tests__/public-mcp.test.ts b/server/src/__tests__/public-mcp.test.ts
+index fa5b302ca5..bcff3148aa 100644
+--- a/server/src/__tests__/public-mcp.test.ts
++++ b/server/src/__tests__/public-mcp.test.ts
+@@ -445,7 +445,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () =>
+     for (const candidate of [
+       { type: "none" },
+       { type: "agent", agentId: randomUUID(), companyId: randomUUID() },
+-      { type: "board", source: "local_implicit", userId: "board" },
++      { type: "agent", agentId: randomUUID(), companyId: randomUUID(), source: "local_implicit" },
+       { type: "board", source: "mcp_oauth", userId: randomUUID() },
+     ] as Request["actor"][]) {
+       actor = candidate;
+@@ -453,9 +453,10 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () =>
+       expect((await request(app).get("/api/mcp/connections")).status).toBe(401);
+       expect((await request(app).delete(`/api/mcp/connections/${randomUUID()}`).set("Origin", config.origin)).status).toBe(401);
+     }
+-    for (const source of ["session", "cloud_tenant"] as const) {
++    for (const source of ["session", "cloud_tenant", "local_implicit"] as const) {
+       actor = { type: "board", source, userId: randomUUID() };
+       expect((await request(app).get("/api/mcp/setup")).body).toMatchObject({ enabled: true, serverUrl: config.resource });
++      expect((await request(app).get("/api/mcp/connections")).status).toBe(200);
+     }
+   });
+ 
+diff --git a/server/src/routes/public-mcp.ts b/server/src/routes/public-mcp.ts
+index b3969071b4..bb65d9a662 100644
+--- a/server/src/routes/public-mcp.ts
++++ b/server/src/routes/public-mcp.ts
+@@ -193,7 +193,12 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
+   };
+   const deviceOAuth = async (code: string) => agentOAuth && await agentOAuth.ownsDevice(code) ? agentOAuth : oauth;
+   const realUser: RequestHandler = (req, _res, next) => {
+-    if (req.actor.type !== "board" || !req.actor.userId || !["session", "cloud_tenant"].includes(req.actor.source ?? "")) {
++    // `local_implicit` is only ever assigned to the signed-in board in
++    // `deploymentMode: "local_trusted"` (server/src/middleware/auth.ts). It is
++    // never attached to agent / key / oauth actors, so the board + userId
++    // checks above keep every non-board actor out while letting the local board
++    // manage assistant connections.
++    if (req.actor.type !== "board" || !req.actor.userId || !["session", "cloud_tenant", "local_implicit"].includes(req.actor.source ?? "")) {
+       throw new McpOAuthError("access_denied", "Sign in to manage assistant connections.", 401);
+     }
+     next();
