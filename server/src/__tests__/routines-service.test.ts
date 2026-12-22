@@ -128,6 +128,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         triggerDetail?: string;
         reason?: string | null;
         payload?: Record<string, unknown> | null;
+        idempotencyKey?: string | null;
         requestedByActorType?: "user" | "agent" | "system";
         requestedByActorId?: string | null;
         contextSnapshot?: Record<string, unknown>;
@@ -146,6 +147,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         triggerDetail?: string;
         reason?: string | null;
         payload?: Record<string, unknown> | null;
+        idempotencyKey?: string | null;
         requestedByActorType?: "user" | "agent" | "system";
         requestedByActorId?: string | null;
         contextSnapshot?: Record<string, unknown>;
@@ -1768,6 +1770,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
           triggerDetail: "system",
           reason: "issue_assigned",
           payload: { issueId: run.linkedIssueId, mutation: "create" },
+          idempotencyKey: `routine-dispatch:${run.id}`,
           requestedByActorType: undefined,
           requestedByActorId: null,
           contextSnapshot: { issueId: run.linkedIssueId, source: "routine.dispatch", responsibleUserId: routine.responsibleUserId },
@@ -2639,28 +2642,288 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues).toHaveLength(1);
   });
 
-  it("fails the run and cleans up the execution issue when wakeup queueing fails", async () => {
-    const { routine, svc } = await seedFixture({
+  it("keeps the committed execution issue when wakeup queueing fails", async () => {
+    let attempts = 0;
+    const { companyId, routine, svc } = await seedFixture({
       wakeup: async () => {
+        attempts += 1;
         throw new Error("queue unavailable");
       },
     });
 
-    const events: string[] = [];
-    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.decisionTargets, event => { events.push(event); });
-    const run = await svc.runRoutine(routine.id, { source: "manual" }).finally(unsubscribe);
-    expect(events).toEqual([]);
+    const run = await svc.runRoutine(routine.id, { source: "manual" });
 
-    expect(run.status).toBe("failed");
-    expect(run.failureReason).toContain("queue unavailable");
-    expect(run.linkedIssueId).toBeNull();
+    expect(run.status).toBe("issue_created");
+    expect(run.linkedIssueId).toBeTruthy();
+    // Transient wakeup failures are retried after the transaction commits.
+    expect(attempts).toBe(3);
 
-    const routineIssues = await db
-      .select({ id: issues.id })
+    const issuesForRoutine = await db
+      .select({ id: issues.id, originRunId: issues.originRunId })
       .from(issues)
-      .where(eq(issues.originId, routine.id));
+      .where(eq(issues.companyId, companyId));
+    expect(issuesForRoutine).toEqual([{ id: run.linkedIssueId, originRunId: run.id }]);
+    const [storedRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, run.id));
+    expect(storedRun?.status).toBe("issue_created");
+    expect(storedRun?.linkedIssueId).toBe(run.linkedIssueId);
+  });
 
-    expect(routineIssues).toHaveLength(0);
+  it("recovers a pending scheduled wakeup on the next tick", async () => {
+    let wakeupAttempts = 0;
+    const { routine, svc } = await seedFixture({
+      wakeup: async (wakeupAgentId, wakeupOpts) => {
+        wakeupAttempts += 1;
+        if (wakeupAttempts <= 3) throw new Error("queue unavailable");
+        const issueId =
+          (typeof wakeupOpts.payload?.issueId === "string" && wakeupOpts.payload.issueId) ||
+          (typeof wakeupOpts.contextSnapshot?.issueId === "string" && wakeupOpts.contextSnapshot.issueId) ||
+          null;
+        if (!issueId) return null;
+        const queuedRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: queuedRunId,
+          companyId: routine.companyId,
+          agentId: wakeupAgentId,
+          invocationSource: wakeupOpts.source ?? "assignment",
+          triggerDetail: wakeupOpts.triggerDetail ?? null,
+          status: "queued",
+          contextSnapshot: { ...(wakeupOpts.contextSnapshot ?? {}), issueId },
+        });
+        await db.update(issues).set({ executionRunId: queuedRunId, executionLockedAt: new Date() })
+          .where(eq(issues.id, issueId));
+        return { id: queuedRunId };
+      },
+    });
+    const { trigger } = await svc.createTrigger(
+      routine.id,
+      { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" },
+      {},
+    );
+
+    const firstTick = new Date(trigger.nextRunAt!.getTime() + 1_000);
+    expect(await svc.tickScheduledTriggers(firstTick)).toEqual({ triggered: 1 });
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(run?.status).toBe("issue_created");
+    expect(wakeupAttempts).toBe(3);
+
+    // The issue is committed but has no heartbeat run yet. The next tick's
+    // pending-wakeup scan retries the wakeup with the same idempotency key.
+    const secondTick = new Date(firstTick.getTime() + 60_000);
+    expect(await svc.tickScheduledTriggers(secondTick)).toEqual({ triggered: 0 });
+    expect(wakeupAttempts).toBe(4);
+    const heartbeatForIssue = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${run!.linkedIssueId}`);
+    expect(heartbeatForIssue).toMatchObject([{ status: "queued", agentId: routine.assigneeAgentId }]);
+
+    // Once the heartbeat run exists, the scan stops retrying.
+    expect(await svc.tickScheduledTriggers(new Date(secondTick.getTime() + 60_000))).toEqual({ triggered: 0 });
+    expect(wakeupAttempts).toBe(4);
+  });
+
+  it("schedules an agent-created routine after committing the routine lock", async () => {
+    const wakeups: Array<{ idempotencyKey?: string | null; requestedByActorId?: string | null; requestedByActorType?: string }> = [];
+    const { companyId, agentId, projectId, svc } = await seedFixture({
+      wakeup: async (wakeupAgentId, wakeupOpts) => {
+        wakeups.push(wakeupOpts);
+        // Simulate heartbeat.wakeup's separate transaction, which locks the
+        // assignee agent row FOR UPDATE. Before the fix the dispatch
+        // transaction held FOR SHARE on this row and deadlocked here.
+        return db.transaction(async (tx) => {
+          await tx.execute(sql`set local lock_timeout = '1000ms'`);
+          await tx.execute(sql`select id from agents where id = ${wakeupAgentId} for update`);
+          const issueId =
+            (typeof wakeupOpts.payload?.issueId === "string" && wakeupOpts.payload.issueId) ||
+            (typeof wakeupOpts.contextSnapshot?.issueId === "string" && wakeupOpts.contextSnapshot.issueId) ||
+            null;
+          if (!issueId) return null;
+          const queuedRunId = randomUUID();
+          await tx.insert(heartbeatRuns).values({
+            id: queuedRunId,
+            companyId,
+            agentId: wakeupAgentId,
+            invocationSource: wakeupOpts.source ?? "assignment",
+            triggerDetail: wakeupOpts.triggerDetail ?? null,
+            status: "queued",
+            contextSnapshot: { ...(wakeupOpts.contextSnapshot ?? {}), issueId },
+          });
+          await tx.update(issues).set({ executionRunId: queuedRunId, executionLockedAt: new Date() })
+            .where(eq(issues.id, issueId));
+          return { id: queuedRunId };
+        });
+      },
+    });
+    const routine = await svc.create(companyId, {
+      projectId,
+      goalId: null,
+      parentIssueId: null,
+      title: "agent-created scheduled routine",
+      description: "Run as the agent that created it",
+      assigneeAgentId: agentId,
+      priority: "medium",
+      status: "active",
+      concurrencyPolicy: "coalesce_if_active",
+      catchUpPolicy: "skip_missed",
+      variables: [],
+    }, { agentId });
+    const { trigger } = await svc.createTrigger(
+      routine.id,
+      { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" },
+      { agentId },
+    );
+    const due = trigger.nextRunAt!;
+
+    expect(await svc.tickScheduledTriggers(due)).toEqual({ triggered: 1 });
+
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(run).toMatchObject({
+      source: "schedule",
+      status: "issue_created",
+      triggerId: trigger.id,
+      routineId: routine.id,
+    });
+    expect(run!.linkedIssueId).toBeTruthy();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, run!.linkedIssueId!));
+    expect(issue).toMatchObject({
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: run!.id,
+      assigneeAgentId: agentId,
+    });
+    const [updatedRoutine] = await db.select().from(routines).where(eq(routines.id, routine.id));
+    expect(updatedRoutine?.lastTriggeredAt).toEqual(run!.triggeredAt);
+    expect(updatedRoutine?.lastEnqueuedAt).toEqual(run!.triggeredAt);
+    const [updatedTrigger] = await db
+      .select()
+      .from(routineTriggers)
+      .where(eq(routineTriggers.id, trigger.id));
+    expect(updatedTrigger?.lastFiredAt).toEqual(run!.triggeredAt);
+    expect(updatedTrigger?.lastResult).toMatch(/Created execution issue/);
+    expect(updatedTrigger!.nextRunAt!.getTime()).toBeGreaterThan(due.getTime());
+    const queuedRun = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, issue!.executionRunId!));
+    expect(queuedRun).toMatchObject([{ status: "queued", agentId }]);
+    expect(wakeups).toMatchObject([{
+      requestedByActorType: "agent",
+      requestedByActorId: agentId,
+      idempotencyKey: `routine-dispatch:${run!.id}`,
+    }]);
+  });
+
+  it("keeps the scheduled slot due when dispatch fails and retries on the next tick", async () => {
+    const { companyId, agentId, projectId, svc } = await seedFixture();
+    const authorId = randomUUID();
+    await db.insert(agents).values({
+      id: authorId,
+      companyId,
+      name: "RoutineAuthor",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const routine = await svc.create(companyId, {
+      projectId,
+      goalId: null,
+      parentIssueId: null,
+      title: "agent-authored schedule",
+      description: "Run despite permission failures",
+      assigneeAgentId: agentId,
+      priority: "medium",
+      status: "active",
+      concurrencyPolicy: "coalesce_if_active",
+      catchUpPolicy: "skip_missed",
+      variables: [],
+    }, { agentId: authorId });
+    const { trigger } = await svc.createTrigger(
+      routine.id,
+      { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" },
+      { agentId: authorId },
+    );
+    const due = trigger.nextRunAt!;
+
+    await db.update(agents)
+      .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+      .where(eq(agents.id, authorId));
+    expect(await svc.tickScheduledTriggers(due)).toEqual({ triggered: 0 });
+
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id))).toEqual([]);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toEqual([]);
+    const [failedTrigger] = await db
+      .select()
+      .from(routineTriggers)
+      .where(eq(routineTriggers.id, trigger.id));
+    expect(failedTrigger?.nextRunAt).toEqual(due);
+    expect(failedTrigger?.lastFiredAt).toBeNull();
+    const [failedRoutine] = await db.select().from(routines).where(eq(routines.id, routine.id));
+    expect(failedRoutine?.lastTriggeredAt).toBeNull();
+
+    await db.update(agents).set({ permissions: {} }).where(eq(agents.id, authorId));
+    expect(await svc.tickScheduledTriggers(due)).toEqual({ triggered: 1 });
+
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(run?.status).toBe("issue_created");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, run!.linkedIssueId!));
+    expect(issue?.originRunId).toBe(run!.id);
+    const [retriedTrigger] = await db
+      .select()
+      .from(routineTriggers)
+      .where(eq(routineTriggers.id, trigger.id));
+    expect(retriedTrigger?.lastFiredAt).toEqual(run!.triggeredAt);
+    expect(retriedTrigger!.nextRunAt!.getTime()).toBeGreaterThan(due.getTime());
+  });
+
+  it("rolls back issue creation with the routine transaction when ledger finalization fails", async () => {
+    const { routine, svc } = await seedFixture();
+    const { trigger } = await svc.createTrigger(
+      routine.id,
+      { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" },
+      {},
+    );
+    const due = trigger.nextRunAt!;
+
+    await db.execute(sql.raw(`
+      create or replace function test_fail_routine_touch() returns trigger language plpgsql as $$
+      begin
+        raise exception 'simulated routine ledger failure';
+      end
+      $$
+    `));
+    await db.execute(sql.raw(`
+      create trigger test_fail_routine_touch_trg
+      before update on routines
+      for each row when (new.id = '${routine.id}'::uuid)
+      execute function test_fail_routine_touch()
+    `));
+    try {
+      expect(await svc.tickScheduledTriggers(due)).toEqual({ triggered: 0 });
+      expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id))).toEqual([]);
+      expect(
+        await db.select().from(issues).where(eq(issues.originId, routine.id)),
+      ).toEqual([]);
+      const [triggerAfterFailure] = await db
+        .select()
+        .from(routineTriggers)
+        .where(eq(routineTriggers.id, trigger.id));
+      expect(triggerAfterFailure?.nextRunAt).toEqual(due);
+      expect(triggerAfterFailure?.lastFiredAt).toBeNull();
+      const [routineAfterFailure] = await db.select().from(routines).where(eq(routines.id, routine.id));
+      expect(routineAfterFailure?.lastTriggeredAt).toBeNull();
+    } finally {
+      await db.execute(sql`drop trigger if exists test_fail_routine_touch_trg on routines`);
+      await db.execute(sql`drop function if exists test_fail_routine_touch()`);
+    }
+
+    expect(await svc.tickScheduledTriggers(due)).toEqual({ triggered: 1 });
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(run?.status).toBe("issue_created");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, run!.linkedIssueId!));
+    expect(issue?.originRunId).toBe(run!.id);
   });
 
   it("accepts standard second-precision webhook timestamps for HMAC triggers", async () => {

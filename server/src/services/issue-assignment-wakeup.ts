@@ -46,6 +46,7 @@ export function queueIssueAssignmentWakeup(input: {
   chatConversationId?: string | null;
   allowRunCoalescing?: boolean;
   rethrowOnError?: boolean;
+  idempotencyKey?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;
 }) {
   if (!input.issue.assigneeAgentId || input.issue.status === "backlog") return;
@@ -63,6 +64,7 @@ export function queueIssueAssignmentWakeup(input: {
       },
       requestedByActorType: input.requestedByActorType,
       requestedByActorId: input.requestedByActorId ?? null,
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       ...(input.allowRunCoalescing !== undefined ? { allowRunCoalescing: input.allowRunCoalescing } : {}),
       ...(input.requestedByActorCompanyId ? { requestedByActorCompanyId: input.requestedByActorCompanyId } : {}),
       ...(input.durableChatRequest
