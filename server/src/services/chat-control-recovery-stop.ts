@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { runTaskContextColumn } from "./run-task-binding.js";
 import {
   agentWakeupRequests,
@@ -65,7 +65,6 @@ export function readChatControlRecoveryAdmission(
     return "invalid";
   return value.phase;
 }
-const MAX_ANCESTRY = 64;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -182,6 +181,150 @@ export async function readChatControlNativeParent(
     : { kind: "clear" };
 }
 
+const ancestryRunSelection = {
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  issueId: heartbeatRuns.issueId,
+  agentId: heartbeatRuns.agentId,
+  nativeIssueId: heartbeatRuns.nativeIssueId,
+  wakeupRequestId: heartbeatRuns.wakeupRequestId,
+  retryOfRunId: heartbeatRuns.retryOfRunId,
+  createdAt: heartbeatRuns.createdAt,
+  contextSnapshot: runTaskContextColumn,
+};
+type AncestryRun = {
+  id: string;
+  companyId: string;
+  issueId: string | null;
+  agentId: string;
+  nativeIssueId: string | null;
+  wakeupRequestId: string | null;
+  retryOfRunId: string | null;
+  createdAt: Date;
+  contextSnapshot: unknown;
+};
+type AncestryWake = typeof agentWakeupRequests.$inferSelect;
+type AncestryChatAction = typeof chatActions.$inferSelect;
+type IssueAncestry = {
+  runs: Map<string, AncestryRun>;
+  // Runs that the historical "previous run on this issue" lookup may pick,
+  // already ordered newest-first exactly as that query ordered them.
+  previousCandidates: AncestryRun[];
+  wakes: Map<string, AncestryWake>;
+  actions: Map<string, AncestryChatAction>;
+  freshBoardCauseRunIds: Set<string>;
+};
+
+// Long-lived tasks accumulate hundreds of pure system continuations. Loading
+// the issue's ancestry in bulk keeps verification cheap and lets the walk reach
+// the real root (chat action or explicit Board cause) instead of failing at a
+// fixed hop count. Cycle detection below still terminates malformed chains.
+function isPreviousRunCandidate(run: AncestryRun, issueId: string) {
+  return (
+    run.issueId === issueId ||
+    run.nativeIssueId === issueId ||
+    record(run.contextSnapshot).issueId === issueId
+  );
+}
+
+async function loadIssueAncestry(
+  db: Db,
+  scope: ChatControlRecoveryScope,
+): Promise<IssueAncestry> {
+  const runs = (await db
+    .select(ancestryRunSelection)
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, scope.companyId),
+        or(
+          eq(heartbeatRuns.id, scope.sourceRunId),
+          eq(heartbeatRuns.issueId, scope.issueId),
+          eq(heartbeatRuns.nativeIssueId, scope.issueId),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`,
+          sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${scope.issueId}`,
+        ),
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))) as AncestryRun[];
+  const wakeIds = [
+    ...new Set(
+      runs
+        .map((run) => run.wakeupRequestId)
+        .filter((value): value is string => Boolean(value)),
+    ),
+  ];
+  const wakes: AncestryWake[] =
+    wakeIds.length === 0
+      ? []
+      : await db
+          .select()
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, scope.companyId),
+              eq(agentWakeupRequests.agentId, scope.agentId),
+              inArray(agentWakeupRequests.id, wakeIds),
+            ),
+          );
+  const actions: AncestryChatAction[] =
+    wakeIds.length === 0
+      ? []
+      : await db
+          .select()
+          .from(chatActions)
+          .where(
+            and(
+              eq(chatActions.companyId, scope.companyId),
+              inArray(chatActions.id, wakeIds),
+              inArray(chatActions.kind, ["inbound_wakeup", "failed_run_retry"]),
+            ),
+          );
+  const freshBoardCauseRows =
+    runs.length === 0
+      ? []
+      : await db
+          .select({ runId: agentWakeupRequests.runId })
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, scope.companyId),
+              eq(agentWakeupRequests.agentId, scope.agentId),
+              inArray(
+                agentWakeupRequests.runId,
+                runs.map((run) => run.id),
+              ),
+              eq(agentWakeupRequests.status, "coalesced"),
+              eq(agentWakeupRequests.requestedByActorType, "user"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+              sql`not exists (select 1 from chat_actions chat_cause where chat_cause.company_id = ${scope.companyId}::uuid and chat_cause.id = ${agentWakeupRequests.id})`,
+            ),
+          );
+  return {
+    runs: new Map(runs.map((run) => [run.id, run])),
+    previousCandidates: runs.filter((run) =>
+      isPreviousRunCandidate(run, scope.issueId),
+    ),
+    wakes: new Map(wakes.map((wake) => [wake.id, wake])),
+    actions: new Map(actions.map((action) => [action.id, action])),
+    freshBoardCauseRunIds: new Set(
+      freshBoardCauseRows
+        .map((row) => row.runId)
+        .filter((value): value is string => Boolean(value)),
+    ),
+  };
+}
+
+function previousIssueRun(
+  candidates: AncestryRun[],
+  run: AncestryRun,
+): AncestryRun | undefined {
+  const createdAt = run.createdAt.getTime();
+  return candidates.find(
+    (candidate) => candidate.createdAt.getTime() < createdAt,
+  );
+}
+
 /** Historical stop evidence, never a grant to execute. A later explicit Board
  * cause breaks the ancestry; a chat-looking context string proves nothing.
  * lockConversation is used inside the caller's claim transaction. Close receipt
@@ -193,30 +336,17 @@ export async function readChatControlRecoveryStop(
   lockConversation = false,
 ): Promise<ChatControlRecoveryStop> {
   if (!Object.values(scope).every(id)) return { kind: "unresolved" };
+  const ancestry = await loadIssueAncestry(db, scope);
   let runId = scope.sourceRunId;
   const seen = new Set<string>();
-  for (let depth = 0; depth < MAX_ANCESTRY; depth++) {
+  let depth = 0;
+  while (true) {
     if (seen.has(runId)) return { kind: "unresolved" };
     seen.add(runId);
-    const [run] = await db
-      .select({
-        id: heartbeatRuns.id,
-        companyId: heartbeatRuns.companyId,
-        agentId: heartbeatRuns.agentId,
-        nativeIssueId: heartbeatRuns.nativeIssueId,
-        wakeupRequestId: heartbeatRuns.wakeupRequestId,
-        retryOfRunId: heartbeatRuns.retryOfRunId,
-        createdAt: heartbeatRuns.createdAt,
-        contextSnapshot: runTaskContextColumn,
-      })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, runId),
-          eq(heartbeatRuns.companyId, scope.companyId),
-        ),
-      )
-      .limit(1);
+    const run = ancestry.runs.get(runId);
+    // A run that could pass the task-binding check below always matches the
+    // bulk predicate (issueId, nativeIssueId, context issueId or taskId), so a
+    // miss here is absent or foreign, exactly like the old lookup.
     if (
       !run ||
       (run.nativeIssueId !== null && run.nativeIssueId !== scope.issueId) ||
@@ -226,48 +356,13 @@ export async function readChatControlRecoveryStop(
       return { kind: "unresolved" };
     if (run.agentId !== scope.agentId)
       return { kind: depth > 0 ? "clear" : "unresolved" };
-    const [wake] = run.wakeupRequestId
-      ? await db
-          .select()
-          .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.id, run.wakeupRequestId),
-              eq(agentWakeupRequests.companyId, scope.companyId),
-              eq(agentWakeupRequests.agentId, scope.agentId),
-            ),
-          )
-          .limit(1)
-      : [];
-    const [freshBoardCause] = await db
-      .select({ id: agentWakeupRequests.id })
-      .from(agentWakeupRequests)
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, scope.companyId),
-          eq(agentWakeupRequests.agentId, scope.agentId),
-          eq(agentWakeupRequests.runId, run.id),
-          eq(agentWakeupRequests.status, "coalesced"),
-          eq(agentWakeupRequests.requestedByActorType, "user"),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
-          sql`not exists (select 1 from chat_actions chat_cause where chat_cause.company_id = ${scope.companyId}::uuid and chat_cause.id = ${agentWakeupRequests.id})`,
-        ),
-      )
-      .limit(1);
-    if (freshBoardCause) return { kind: "clear" };
-    const [action] = run.wakeupRequestId
-      ? await db
-          .select()
-          .from(chatActions)
-          .where(
-            and(
-              eq(chatActions.id, run.wakeupRequestId),
-              eq(chatActions.companyId, scope.companyId),
-              inArray(chatActions.kind, ["inbound_wakeup", "failed_run_retry"]),
-            ),
-          )
-          .limit(1)
-      : [];
+    if (ancestry.freshBoardCauseRunIds.has(run.id)) return { kind: "clear" };
+    const wake = run.wakeupRequestId
+      ? ancestry.wakes.get(run.wakeupRequestId)
+      : undefined;
+    const action = run.wakeupRequestId
+      ? ancestry.actions.get(run.wakeupRequestId)
+      : undefined;
     if (!action) {
       if (
         wake?.source === "automation" &&
@@ -282,6 +377,7 @@ export async function readChatControlRecoveryStop(
         if (nativeParent.kind === "parent") {
           if (run.retryOfRunId && run.retryOfRunId !== nativeParent.runId)
             return { kind: "unresolved" };
+          depth += 1;
           runId = nativeParent.runId;
           continue;
         }
@@ -298,27 +394,13 @@ export async function readChatControlRecoveryStop(
           ));
       if (!automatic) return { kind: "clear" };
       if (id(run.retryOfRunId)) {
+        depth += 1;
         runId = run.retryOfRunId;
         continue;
       }
-      const [previous] = await db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, scope.companyId),
-            ne(heartbeatRuns.id, run.id),
-            lt(heartbeatRuns.createdAt, run.createdAt),
-            or(
-              eq(heartbeatRuns.issueId, scope.issueId),
-              eq(heartbeatRuns.nativeIssueId, scope.issueId),
-              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`,
-            ),
-          ),
-        )
-        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-        .limit(1);
+      const previous = previousIssueRun(ancestry.previousCandidates, run);
       if (!previous) return { kind: "clear" };
+      depth += 1;
       runId = previous.id;
       continue;
     }

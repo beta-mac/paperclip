@@ -13780,7 +13780,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   );
 
   async function seedChatAutomaticChild(
-    source: Awaited<ReturnType<typeof seedCommittedChatControlStop>>,
+    source: {
+      companyId: string;
+      issueId: string;
+      agentId: string;
+      runId: string;
+      sourceCommentId?: string;
+    },
     extra?: {
       parentId?: string;
       comments?: boolean;
@@ -13794,7 +13800,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       issueId: source.issueId,
       taskId: source.issueId,
       source: "native_status_decision",
-      ...(extra?.comments ? { wakeCommentIds: [source.sourceCommentId] } : {}),
+      ...(extra?.comments && source.sourceCommentId
+        ? { wakeCommentIds: [source.sourceCommentId] }
+        : {}),
     };
     await db.insert(agentWakeupRequests).values({
       id: wakeupRequestId,
@@ -13809,7 +13817,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       runId,
       payload: {
         issueId: source.issueId,
-        ...(extra?.comments
+        ...(extra?.comments && source.sourceCommentId
           ? {
               _paperclipWakeContext: {
                 wakeCommentIds: [source.sourceCommentId],
@@ -13836,7 +13844,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   }
 
   const chatStopScope = (
-    source: Awaited<ReturnType<typeof seedCommittedChatControlStop>>,
+    source: {
+      companyId: string;
+      issueId: string;
+      agentId: string;
+      runId: string;
+    },
     sourceRunId: string = source.runId,
   ) => ({
     companyId: source.companyId,
@@ -14731,7 +14744,33 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 
-  it("defers exhausted automatic ancestry without claiming a close or launching work", async () => {
+  it("claims a replacement run whose issue has more than 64 pure system continuation ancestors", async () => {
+    const source = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "succeeded",
+      retryReason: "issue_continuation_needed",
+      livenessState: "advanced",
+    });
+    let parentId = source.runId;
+    for (let index = 0; index < 70; index++)
+      parentId = (
+        await seedChatAutomaticChild(source, {
+          parentId,
+          status: index === 69 ? "queued" : "succeeded",
+        })
+      ).runId;
+    expect(
+      (await readChatControlRecoveryStop(db, chatStopScope(source, parentId)))
+        .kind,
+    ).toBe("clear");
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).toHaveBeenCalled();
+    expect((await heartbeat.getRun(parentId))?.status).toBe("succeeded");
+  });
+
+  it("stops automatic ancestry past the old hop limit when it leads to a committed chat close", async () => {
     const source = await seedCommittedChatControlStop();
     let parentId = source.runId;
     for (let index = 0; index < 64; index++)
@@ -14744,7 +14783,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(
       (await readChatControlRecoveryStop(db, chatStopScope(source, parentId)))
         .kind,
-    ).toBe("unresolved");
+    ).toBe("stopped");
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedRuns();
     expect(
@@ -14754,7 +14793,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, parentId))
       )[0],
-    ).toMatchObject({ status: "queued", startedAt: null, errorCode: null });
+    ).toMatchObject({
+      status: "cancelled",
+      errorCode: CHAT_CONTROL_RECOVERY_STOP_CODE,
+      startedAt: null,
+    });
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 

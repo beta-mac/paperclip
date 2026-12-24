@@ -798,7 +798,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
+        if (proof.kind === "unresolved" && stage === "claim") {
+          logger.warn(
+            {
+              event: "chat_control_recovery.claim_deferred_unresolved",
+              companyId: run.companyId,
+              agentId: run.agentId,
+              issueId,
+              runId: run.id,
+            },
+            "automatic continuation left queued because its chat control recovery proof could not be verified; review the task or send a fresh Board/chat request",
+          );
+          return null;
+        }
         const now = new Date();
         const stopped = proof.kind === "stopped";
         const code = stopped
